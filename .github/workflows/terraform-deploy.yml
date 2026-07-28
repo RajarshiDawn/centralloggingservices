@@ -1,0 +1,123 @@
+name: Terraform Deploy
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths:
+      - "deployment-code/**"
+      - ".github/workflows/terraform-deploy.yml"
+
+permissions:
+  id-token: write
+  contents: read
+  security-events: write
+
+defaults:
+  run:
+    working-directory: deployment-code
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    environment: PROD
+
+    env:
+      ARM_CLIENT_ID:       ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID:       ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.workload_subscription_id }}
+      ARM_USE_OIDC:        "true"
+      ARM_USE_AZUREAD:     "true"
+
+      TF_VAR_workload_subscription_id:          ${{ vars.workload_subscription_id }}
+      TF_VAR_resource_group_name:               ${{ vars.resource_group_name }}
+      TF_VAR_location:                          ${{ vars.location }}
+      TF_VAR_law_name:                          ${{ vars.law_name }}
+      TF_VAR_law_sku:                           ${{ vars.law_sku }}
+      TF_VAR_law_retention_in_days:             ${{ vars.law_retention_in_days }}
+      TF_VAR_law_daily_quota_gb:                ${{ vars.law_daily_quota_gb }}
+      TF_VAR_law_internet_ingestion_enabled:    ${{ vars.law_internet_ingestion_enabled }}
+      TF_VAR_law_internet_query_enabled:        ${{ vars.law_internet_query_enabled }}
+      TF_VAR_law_identity_type:                 ${{ vars.law_identity_type }}
+      TF_VAR_enable_telemetry:                  ${{ vars.enable_telemetry }}
+      TF_VAR_tags:                              ${{ vars.tags }}
+
+      TFSTATE_RESOURCE_GROUP:   ${{ vars.TFSTATE_RESOURCE_GROUP }}
+      TFSTATE_STORAGE_ACCOUNT:  ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+      TFSTATE_CONTAINER:        ${{ vars.TFSTATE_CONTAINER }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Debug - list deployment-code contents
+        working-directory: .
+        run: |
+          pwd
+          ls -la
+          find deployment-code -name "*.tf"
+
+      # --- Checkov: runs on non-main branches, before infra credentials are involved ---
+      - name: Run Checkov
+        if: github.ref != 'refs/heads/main'
+        id: checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: deployment-code
+          framework: terraform
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+          soft_fail: false
+
+      - name: Upload Checkov SARIF to Security tab
+        if: github.ref != 'refs/heads/main'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov-results.sarif
+          category: checkov
+
+      - name: Upload Checkov results artifact
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-results-${{ github.run_id }}
+          path: checkov-results.sarif
+          retention-days: 5
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id:              ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id:              ${{ vars.AZURE_TENANT_ID }}
+          subscription-id:        ${{ vars.workload_subscription_id }}
+          enable-AzPSSession:     false
+          environment:            azurecloud
+          allow-no-subscriptions: false
+          audience:               api://AzureADTokenExchange
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.0"
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}" \
+            -backend-config="key=${{ github.event.repository.name }}.tfstate"
+
+      - name: Terraform Plan
+        run: terraform plan -out=tfplan
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ github.run_id }}
+          path: deployment-code/tfplan
+          retention-days: 5
+
+      - name: Terraform Apply
+        if: github.ref == 'refs/heads/main'
+        run: terraform apply -auto-approve tfplan
